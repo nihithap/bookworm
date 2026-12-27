@@ -1,0 +1,193 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Bookworm PostgreSQL on RDS: private, encrypted, TLS enforced, backups on, password generated
+  and rotated by RDS in Secrets Manager.
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: bookworm
+    AllowedPattern: "^[a-z][a-z0-9-]{1,18}$"
+  Environment:
+    Type: String
+    AllowedValues: [dev, staging, prod]
+  DbInstanceClass:
+    Type: String
+    Default: db.t4g.micro
+    AllowedValues:
+      - db.t4g.micro
+      - db.t4g.small
+      - db.t4g.medium
+      - db.t4g.large
+      - db.m6g.large
+      - db.m6g.xlarge
+      - db.m7g.large
+      - db.m7g.xlarge
+      - db.r6g.large
+      - db.r6g.xlarge
+  EngineVersion:
+    Type: String
+    Default: "16"
+    AllowedPattern: "^16(\\.\\d{1,2})?$"
+    Description: PostgreSQL 16, the version the schema and tests were verified on. A bare "16" lets RDS choose its default minor version.
+  AllocatedStorageGiB:
+    Type: Number
+    Default: 20
+    MinValue: 20
+    MaxValue: 16384
+  MaxAllocatedStorageGiB:
+    Type: Number
+    Default: 100
+    MinValue: 20
+    MaxValue: 65536
+    Description: Storage autoscaling ceiling.
+  MultiAz:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+  BackupRetentionDays:
+    Type: Number
+    Default: 7
+    MinValue: 1
+    MaxValue: 35
+  DeletionProtection:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+  PerformanceInsights:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: Not offered on db.t4g.micro or db.t4g.small. Seven days of history are free.
+  DatabaseName:
+    Type: String
+    Default: bookworm
+    AllowedPattern: "^[a-z][a-z0-9_]{0,62}$"
+  MasterUsername:
+    Type: String
+    Default: bookworm
+    AllowedPattern: "^[a-z][a-z0-9_]{0,15}$"
+  CaCertificateIdentifier:
+    Type: String
+    Default: rds-ca-rsa2048-g1
+
+Conditions:
+  UsePerformanceInsights: !Equals [!Ref PerformanceInsights, "true"]
+
+Resources:
+  StorageKey:
+    Type: AWS::KMS::Key
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: !Sub "${ProjectName}-${Environment} database storage, snapshots and Performance Insights"
+      EnableKeyRotation: true
+      KeyPolicy:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: EnableIamPolicies
+            Effect: Allow
+            Principal: { AWS: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:root" }
+            Action: "kms:*"
+            Resource: "*"
+  StorageKeyAlias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: !Sub "alias/${ProjectName}-${Environment}-database"
+      TargetKeyId: !Ref StorageKey
+
+  SubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: !Sub "${ProjectName}-${Environment} private subnets"
+      SubnetIds: !Split [",", !ImportValue { "Fn::Sub": "${ProjectName}-${Environment}-PrivateSubnetIds" }]
+
+  ParameterGroup:
+    Type: AWS::RDS::DBParameterGroup
+    Properties:
+      Description: !Sub "${ProjectName}-${Environment} PostgreSQL 16"
+      Family: postgres16
+      Parameters:
+        rds.force_ssl: "1"
+        log_min_duration_statement: "1000"
+        log_connections: "1"
+        log_disconnections: "1"
+        log_lock_waits: "1"
+        idle_in_transaction_session_timeout: "60000"
+
+  MonitoringRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: monitoring.rds.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { "aws:SourceAccount": !Ref "AWS::AccountId" }
+      ManagedPolicyArns:
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/service-role/AmazonRDSEnhancedMonitoringRole"
+
+  Database:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Snapshot
+    UpdateReplacePolicy: Snapshot
+    Properties:
+      DBInstanceIdentifier: !Sub "${ProjectName}-${Environment}-db"
+      Engine: postgres
+      EngineVersion: !Ref EngineVersion
+      DBInstanceClass: !Ref DbInstanceClass
+      DBName: !Ref DatabaseName
+      MasterUsername: !Ref MasterUsername
+      # RDS generates the password, stores it in Secrets Manager and rotates it every 7 days.
+      ManageMasterUserPassword: true
+      AllocatedStorage: !Ref AllocatedStorageGiB
+      MaxAllocatedStorage: !Ref MaxAllocatedStorageGiB
+      StorageType: gp3
+      StorageEncrypted: true
+      KmsKeyId: !GetAtt StorageKey.Arn
+      MultiAZ: !Ref MultiAz
+      DBSubnetGroupName: !Ref SubnetGroup
+      VPCSecurityGroups:
+        - !ImportValue { "Fn::Sub": "${ProjectName}-${Environment}-DatabaseSecurityGroupId" }
+      DBParameterGroupName: !Ref ParameterGroup
+      PubliclyAccessible: false
+      CACertificateIdentifier: !Ref CaCertificateIdentifier
+      BackupRetentionPeriod: !Ref BackupRetentionDays
+      PreferredBackupWindow: "21:00-22:00"
+      PreferredMaintenanceWindow: "sun:22:30-sun:23:30"
+      CopyTagsToSnapshot: true
+      DeleteAutomatedBackups: false
+      DeletionProtection: !Ref DeletionProtection
+      AutoMinorVersionUpgrade: true
+      EnableIAMDatabaseAuthentication: true
+      EnablePerformanceInsights: !If [UsePerformanceInsights, true, false]
+      PerformanceInsightsKMSKeyId: !If [UsePerformanceInsights, !GetAtt StorageKey.Arn, !Ref "AWS::NoValue"]
+      PerformanceInsightsRetentionPeriod: !If [UsePerformanceInsights, 7, !Ref "AWS::NoValue"]
+      MonitoringInterval: 60
+      MonitoringRoleArn: !GetAtt MonitoringRole.Arn
+      EnableCloudwatchLogsExports: [postgresql, upgrade]
+      Tags:
+        - { Key: Name, Value: !Sub "${ProjectName}-${Environment}-db" }
+
+Outputs:
+  DatabaseIdentifier:
+    Value: !Ref Database
+    Export: { Name: !Sub "${ProjectName}-${Environment}-DatabaseIdentifier" }
+  DatabaseEndpoint:
+    Value: !GetAtt Database.Endpoint.Address
+    Export: { Name: !Sub "${ProjectName}-${Environment}-DatabaseEndpoint" }
+  DatabasePort:
+    Value: !GetAtt Database.Endpoint.Port
+    Export: { Name: !Sub "${ProjectName}-${Environment}-DatabasePort" }
+  DatabaseName:
+    Value: !Ref DatabaseName
+    Export: { Name: !Sub "${ProjectName}-${Environment}-DatabaseName" }
+  DatabaseUsername:
+    Value: !Ref MasterUsername
+    Export: { Name: !Sub "${ProjectName}-${Environment}-DatabaseUsername" }
+  DatabaseSecretArn:
+    Description: Secret holding the generated "username" and "password" (managed and rotated by RDS).
+    Value: !GetAtt Database.MasterUserSecret.SecretArn
+    Export: { Name: !Sub "${ProjectName}-${Environment}-DatabaseSecretArn" }

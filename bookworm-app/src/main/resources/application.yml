@@ -1,0 +1,38 @@
+spring:
+  application:
+    name: bookworm
+  datasource:
+    url: jdbc:postgresql://localhost:5432/bookworm
+    username: bookworm
+    # No password here: set SPRING_DATASOURCE_PASSWORD.
+  jpa:
+    open-in-view: false
+    hibernate:
+      ddl-auto: validate          # Flyway owns the schema; Hibernate only checks that the entities match it
+  flyway:
+    enabled: true
+    locations: classpath:db/migration
+  jackson:
+    deserialization:
+      fail-on-unknown-properties: true
+
+server:
+  port: 8080
+  shutdown: graceful
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info
+  endpoint:
+    health:
+      probes:
+        enabled: true             # /actuator/health/liveness and /actuator/health/readiness
+      show-details: never
+
+# Secrets are never committed. Set them from the environment:
+#   BOOKWORM_AUTH_JWT_SECRET                      (at least 32 bytes)
+#   BOOKWORM_PAYMENT_GATEWAY_SECRET               (at least 16 characters)
+#   BOOKWORM_FULFILMENT_CARRIER_WEBHOOK_SECRET
+#   BOOKWORM_FULFILMENT_DOWNLOAD_SECRET           (optional; a random key per start-up if empty)

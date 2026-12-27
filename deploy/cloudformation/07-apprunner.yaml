@@ -1,0 +1,227 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Bookworm App Runner service for one environment: runs an immutable ECR image tag, reaches the
+  private database through a VPC connector, takes every secret from Secrets Manager, and sends
+  traces to X-Ray. A deployment is a stack update with a new ImageTag.
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: bookworm
+    AllowedPattern: "^[a-z][a-z0-9-]{1,18}$"
+  Environment:
+    Type: String
+    AllowedValues: [dev, staging, prod]
+  ImageTag:
+    Type: String
+    AllowedPattern: "^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$"
+    Description: Immutable tag in the ECR repository. The pipeline passes the git commit SHA.
+  Cpu:
+    Type: String
+    Default: 1 vCPU
+    AllowedValues: ["1 vCPU", "2 vCPU", "4 vCPU"]
+  Memory:
+    Type: String
+    Default: 2 GB
+    AllowedValues: ["2 GB", "3 GB", "4 GB", "6 GB", "8 GB"]
+    Description: Valid pairs are 1 vCPU with 2 to 4 GB, 2 vCPU with 4 or 6 GB, 4 vCPU with 8 GB or more.
+  MinSize:
+    Type: Number
+    Default: 1
+    MinValue: 1
+    MaxValue: 25
+    Description: Warm instances. Use 2 or more in production so one instance replacement is not an outage.
+  MaxSize:
+    Type: Number
+    Default: 2
+    MinValue: 1
+    MaxValue: 25
+    Description: Hard ceiling on instances, and so on spend and on database connections.
+  MaxConcurrency:
+    Type: Number
+    Default: 80
+    MinValue: 1
+    MaxValue: 200
+    Description: Concurrent requests one instance takes before App Runner adds another.
+  DatabasePoolSize:
+    Type: Number
+    Default: 10
+    MinValue: 2
+    MaxValue: 100
+    Description: Hikari pool per instance. MaxSize x this must stay below the database max_connections.
+  TracingEnabled:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+  TraceSamplingRatio:
+    Type: String
+    Default: "0.1"
+    AllowedPattern: "^(0(\\.\\d+)?|1(\\.0+)?)$"
+    Description: Share of requests traced, 0 to 1. X-Ray bills per recorded trace; use 1 in dev.
+  AttachWebAcl:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: Attach the web ACL exported by 06-waf.yaml.
+  HealthCheckPath:
+    Type: String
+    Default: /actuator/health/liveness
+    Description: Liveness, not readiness, so a database outage does not make App Runner replace every healthy instance.
+
+Conditions:
+  Tracing: !Equals [!Ref TracingEnabled, "true"]
+  UseWaf: !Equals [!Ref AttachWebAcl, "true"]
+
+Resources:
+  VpcConnector:
+    Type: AWS::AppRunner::VpcConnector
+    Properties:
+      VpcConnectorName: !Sub "${ProjectName}-${Environment}-vpc"
+      Subnets: !Split [",", !ImportValue { "Fn::Sub": "${ProjectName}-${Environment}-PrivateSubnetIds" }]
+      SecurityGroups:
+        - !ImportValue { "Fn::Sub": "${ProjectName}-${Environment}-AppRunnerSecurityGroupId" }
+
+  AutoScaling:
+    Type: AWS::AppRunner::AutoScalingConfiguration
+    Properties:
+      AutoScalingConfigurationName: !Sub "${ProjectName}-${Environment}-asc"
+      MinSize: !Ref MinSize
+      MaxSize: !Ref MaxSize
+      MaxConcurrency: !Ref MaxConcurrency
+
+  Observability:
+    Type: AWS::AppRunner::ObservabilityConfiguration
+    Condition: Tracing
+    Properties:
+      ObservabilityConfigurationName: !Sub "${ProjectName}-${Environment}-xray"
+      TraceConfiguration:
+        Vendor: AWSXRAY
+
+  Service:
+    Type: AWS::AppRunner::Service
+    Properties:
+      ServiceName: !Sub "${ProjectName}-${Environment}"
+      SourceConfiguration:
+        AuthenticationConfiguration:
+          AccessRoleArn: !ImportValue { "Fn::Sub": "${ProjectName}-${Environment}-AppRunnerAccessRoleArn" }
+        # Deployments happen only through this stack, never because someone pushed a tag.
+        AutoDeploymentsEnabled: false
+        ImageRepository:
+          ImageRepositoryType: ECR
+          ImageIdentifier: !Sub
+            - "${RepositoryUri}:${ImageTag}"
+            - RepositoryUri: !ImportValue { "Fn::Sub": "${ProjectName}-RepositoryUri" }
+          ImageConfiguration:
+            Port: "8080"
+            RuntimeEnvironmentVariables:
+              - Name: JAVA_OPTS
+                Value: !If
+                  - Tracing
+                  - "-XX:MaxRAMPercentage=75 -XX:+ExitOnOutOfMemoryError -javaagent:/opt/aws-opentelemetry-agent.jar"
+                  - "-XX:MaxRAMPercentage=75 -XX:+ExitOnOutOfMemoryError"
+              - Name: SPRING_DATASOURCE_URL
+                Value: !Sub
+                  - "jdbc:postgresql://${Host}:${Port}/${Name}?sslmode=require"
+                  - Host: !ImportValue { "Fn::Sub": "${ProjectName}-${Environment}-DatabaseEndpoint" }
+                    Port: !ImportValue { "Fn::Sub": "${ProjectName}-${Environment}-DatabasePort" }
+                    Name: !ImportValue { "Fn::Sub": "${ProjectName}-${Environment}-DatabaseName" }
+              - Name: SPRING_DATASOURCE_USERNAME
+                Value: !ImportValue { "Fn::Sub": "${ProjectName}-${Environment}-DatabaseUsername" }
+              - Name: SPRING_DATASOURCE_HIKARI_MAXIMUM_POOL_SIZE
+                Value: !Ref DatabasePoolSize
+              # App Runner terminates TLS; honour X-Forwarded-* so generated links use https.
+              - Name: SERVER_FORWARD_HEADERS_STRATEGY
+                Value: framework
+              - !If
+                - Tracing
+                - { Name: OTEL_SERVICE_NAME, Value: !Sub "${ProjectName}-${Environment}" }
+                - !Ref AWS::NoValue
+              - !If
+                - Tracing
+                - { Name: OTEL_PROPAGATORS, Value: xray }
+                - !Ref AWS::NoValue
+              - !If
+                - Tracing
+                - { Name: OTEL_TRACES_SAMPLER, Value: parentbased_traceidratio }
+                - !Ref AWS::NoValue
+              - !If
+                - Tracing
+                - { Name: OTEL_TRACES_SAMPLER_ARG, Value: !Ref TraceSamplingRatio }
+                - !Ref AWS::NoValue
+              # The App Runner collector takes traces only.
+              - !If
+                - Tracing
+                - { Name: OTEL_METRICS_EXPORTER, Value: none }
+                - !Ref AWS::NoValue
+              - !If
+                - Tracing
+                - { Name: OTEL_LOGS_EXPORTER, Value: none }
+                - !Ref AWS::NoValue
+              - !If
+                - Tracing
+                - { Name: OTEL_EXPORTER_OTLP_PROTOCOL, Value: grpc }
+                - !Ref AWS::NoValue
+              - !If
+                - Tracing
+                - { Name: OTEL_EXPORTER_OTLP_ENDPOINT, Value: "http://localhost:4317" }
+                - !Ref AWS::NoValue
+            RuntimeEnvironmentSecrets:
+              - Name: SPRING_DATASOURCE_PASSWORD
+                Value: !Sub
+                  - "${SecretArn}:password::"
+                  - SecretArn: !ImportValue { "Fn::Sub": "${ProjectName}-${Environment}-DatabaseSecretArn" }
+              - Name: BOOKWORM_AUTH_JWT_SECRET
+                Value: !ImportValue { "Fn::Sub": "${ProjectName}-${Environment}-JwtSigningSecretArn" }
+              - Name: BOOKWORM_PAYMENT_GATEWAY_SECRET
+                Value: !ImportValue { "Fn::Sub": "${ProjectName}-${Environment}-PaymentGatewaySecretArn" }
+              - Name: BOOKWORM_FULFILMENT_CARRIER_WEBHOOK_SECRET
+                Value: !ImportValue { "Fn::Sub": "${ProjectName}-${Environment}-CarrierWebhookSecretArn" }
+              - Name: BOOKWORM_FULFILMENT_DOWNLOAD_SECRET
+                Value: !ImportValue { "Fn::Sub": "${ProjectName}-${Environment}-DownloadLinkSecretArn" }
+      InstanceConfiguration:
+        Cpu: !Ref Cpu
+        Memory: !Ref Memory
+        InstanceRoleArn: !ImportValue { "Fn::Sub": "${ProjectName}-${Environment}-AppRunnerInstanceRoleArn" }
+      HealthCheckConfiguration:
+        Protocol: HTTP
+        Path: !Ref HealthCheckPath
+        Interval: 10
+        Timeout: 5
+        HealthyThreshold: 1
+        # Ten failures at ten seconds leaves the JVM and Flyway about 100 seconds to start.
+        UnhealthyThreshold: 10
+      AutoScalingConfigurationArn: !Ref AutoScaling
+      NetworkConfiguration:
+        IngressConfiguration:
+          IsPubliclyAccessible: true
+        EgressConfiguration:
+          EgressType: VPC
+          VpcConnectorArn: !Ref VpcConnector
+      ObservabilityConfiguration: !If
+        - Tracing
+        - ObservabilityEnabled: true
+          ObservabilityConfigurationArn: !Ref Observability
+        - ObservabilityEnabled: false
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  WebAclAssociation:
+    Type: AWS::WAFv2::WebACLAssociation
+    Condition: UseWaf
+    Properties:
+      ResourceArn: !GetAtt Service.ServiceArn
+      WebACLArn: !ImportValue { "Fn::Sub": "${ProjectName}-${Environment}-WebAclArn" }
+
+Outputs:
+  ServiceUrl:
+    Value: !Sub "https://${Service.ServiceUrl}"
+  ServiceArn:
+    Value: !GetAtt Service.ServiceArn
+    Export: { Name: !Sub "${ProjectName}-${Environment}-ServiceArn" }
+  ServiceId:
+    Value: !GetAtt Service.ServiceId
+    Export: { Name: !Sub "${ProjectName}-${Environment}-ServiceId" }
+  ServiceName:
+    Value: !Sub "${ProjectName}-${Environment}"
+    Export: { Name: !Sub "${ProjectName}-${Environment}-ServiceName" }

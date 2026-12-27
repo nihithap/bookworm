@@ -1,0 +1,9 @@
+bookworm:
+  auth:
+    jwt-secret: test-only-jwt-secret-at-least-32-bytes-long
+    log-tokens: true
+  payment:
+    gateway-secret: test-gateway-secret
+  fulfilment:
+    carrier-webhook-secret: test-carrier-secret
+    download-secret: test-download-secret

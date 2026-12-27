@@ -1,0 +1,79 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Bookworm container registry. One repository per AWS account and region; every environment
+  pulls the same immutable image tag (build once, promote).
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: bookworm
+    AllowedPattern: "^[a-z][a-z0-9-]{1,18}$"
+  RepositoryName:
+    Type: String
+    Default: bookworm/app
+    AllowedPattern: "^[a-z0-9]+(?:[._/-][a-z0-9]+)*$"
+  MaxImageCount:
+    Type: Number
+    Default: 30
+    MinValue: 5
+    MaxValue: 1000
+    Description: Newest images kept. App Runner only needs the running tag; older ones are for rollback.
+  UntaggedImageExpiryDays:
+    Type: Number
+    Default: 3
+    MinValue: 1
+    MaxValue: 30
+
+Resources:
+  Repository:
+    Type: AWS::ECR::Repository
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      RepositoryName: !Ref RepositoryName
+      # A pushed tag can never be overwritten, so a tag always means the same bytes.
+      ImageTagMutability: IMMUTABLE
+      ImageScanningConfiguration:
+        ScanOnPush: true
+      EncryptionConfiguration:
+        EncryptionType: AES256
+      LifecyclePolicy:
+        LifecyclePolicyText: !Sub |
+          {
+            "rules": [
+              {
+                "rulePriority": 1,
+                "description": "Expire untagged images",
+                "selection": {
+                  "tagStatus": "untagged",
+                  "countType": "sinceImagePushed",
+                  "countUnit": "days",
+                  "countNumber": ${UntaggedImageExpiryDays}
+                },
+                "action": { "type": "expire" }
+              },
+              {
+                "rulePriority": 2,
+                "description": "Keep the newest ${MaxImageCount} images",
+                "selection": {
+                  "tagStatus": "any",
+                  "countType": "imageCountMoreThan",
+                  "countNumber": ${MaxImageCount}
+                },
+                "action": { "type": "expire" }
+              }
+            ]
+          }
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+
+Outputs:
+  RepositoryArn:
+    Value: !GetAtt Repository.Arn
+    Export: { Name: !Sub "${ProjectName}-RepositoryArn" }
+  RepositoryName:
+    Value: !Ref Repository
+    Export: { Name: !Sub "${ProjectName}-RepositoryName" }
+  RepositoryUri:
+    Value: !GetAtt Repository.RepositoryUri
+    Export: { Name: !Sub "${ProjectName}-RepositoryUri" }

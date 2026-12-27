@@ -1,0 +1,132 @@
+name: Deploy to App Runner
+
+# Reusable by ci.yml, and run by hand to roll back: pick the environment and an image tag that is
+# already in ECR. Deploying is a CloudFormation update of the App Runner stack with that ImageTag.
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: dev, staging or prod
+        type: string
+        required: true
+      image_tag:
+        description: Tag already pushed to ECR
+        type: string
+        required: true
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Environment to deploy to
+        type: choice
+        options: [dev, staging, prod]
+        required: true
+      image_tag:
+        description: ECR image tag (the commit SHA of the build to run). Use a previous tag to roll back.
+        type: string
+        required: true
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  deploy:
+    name: Deploy ${{ inputs.environment }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    # The environment carries the protection rules (prod: required reviewers) and its own variables.
+    environment:
+      name: ${{ inputs.environment }}
+    # One deployment per environment at a time; a queued one waits instead of cancelling a running one.
+    concurrency:
+      group: deploy-${{ inputs.environment }}
+      cancel-in-progress: false
+    env:
+      PROJECT: bookworm
+      ENVIRONMENT: ${{ inputs.environment }}
+      IMAGE_TAG: ${{ inputs.image_tag }}
+      AWS_REGION: ${{ vars.AWS_REGION }}
+    steps:
+      - name: Check inputs
+        run: |
+          if ! [[ "${IMAGE_TAG}" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$ ]]; then
+            echo "::error::image_tag '${IMAGE_TAG}' is not a valid ECR tag"
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+
+      - name: Assume the ${{ inputs.environment }} role (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          role-session-name: gha-deploy-${{ inputs.environment }}-${{ github.run_id }}
+
+      - name: Check the image exists
+        run: |
+          aws ecr describe-images \
+            --repository-name "${{ vars.ECR_REPOSITORY }}" \
+            --image-ids "imageTag=${IMAGE_TAG}" \
+            --query 'imageDetails[0].imagePushedAt' --output text
+
+      - name: Remember the tag that runs now
+        id: previous
+        run: |
+          previous="$(aws cloudformation describe-stacks \
+            --stack-name "${PROJECT}-${ENVIRONMENT}-apprunner" \
+            --query "Stacks[0].Parameters[?ParameterKey=='ImageTag'].ParameterValue | [0]" \
+            --output text 2>/dev/null || true)"
+          [ "${previous}" = "None" ] && previous=""
+          echo "tag=${previous}" >> "$GITHUB_OUTPUT"
+          echo "Currently running tag: ${previous:-none (first deployment)}"
+
+      - name: Update the App Runner stack
+        env:
+          CFN_ROLE_ARN: ${{ vars.CFN_EXECUTION_ROLE_ARN }}
+        run: bash deploy/scripts/deploy-stack.sh apprunner "${ENVIRONMENT}" "ImageTag=${IMAGE_TAG}"
+
+      - name: Read the service URL
+        id: service
+        run: |
+          url="$(aws cloudformation describe-stacks \
+            --stack-name "${PROJECT}-${ENVIRONMENT}-apprunner" \
+            --query "Stacks[0].Outputs[?OutputKey=='ServiceUrl'].OutputValue | [0]" --output text)"
+          echo "url=${url}" >> "$GITHUB_OUTPUT"
+
+      - name: Smoke test
+        run: |
+          url="${{ steps.service.outputs.url }}"
+          for attempt in $(seq 1 18); do
+            status="$(curl -s -o /tmp/health.json -w '%{http_code}' "${url}/actuator/health/readiness" || true)"
+            echo "attempt ${attempt}: HTTP ${status}"
+            if [ "${status}" = "200" ] && grep -q '"UP"' /tmp/health.json; then
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::${url} did not become ready"
+          exit 1
+
+      # CloudFormation already puts the stack, and App Runner, back if the update itself fails.
+      # This covers the other case: the update succeeded but the service does not answer.
+      - name: Roll back to the previous tag
+        if: failure() && steps.service.outcome == 'success' && steps.previous.outputs.tag != '' && steps.previous.outputs.tag != inputs.image_tag
+        env:
+          CFN_ROLE_ARN: ${{ vars.CFN_EXECUTION_ROLE_ARN }}
+          PREVIOUS_TAG: ${{ steps.previous.outputs.tag }}
+        run: |
+          echo "::warning::Rolling ${ENVIRONMENT} back to ${PREVIOUS_TAG}"
+          bash deploy/scripts/deploy-stack.sh apprunner "${ENVIRONMENT}" "ImageTag=${PREVIOUS_TAG}"
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### ${ENVIRONMENT}"
+            echo "- Requested tag: \`${IMAGE_TAG}\`"
+            echo "- Tag before this run: \`${{ steps.previous.outputs.tag }}\`"
+            echo "- URL: ${{ steps.service.outputs.url }}"
+            echo "- Result: ${{ job.status }}"
+          } >> "$GITHUB_STEP_SUMMARY"

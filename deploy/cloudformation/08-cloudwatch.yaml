@@ -1,0 +1,390 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Bookworm CloudWatch for one environment: log retention for the App Runner and RDS log groups,
+  an error metric from the application log, alarms to an encrypted SNS topic, and a dashboard.
+  Deploy after 07-apprunner (the log group names contain the service id).
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: bookworm
+    AllowedPattern: "^[a-z][a-z0-9-]{1,18}$"
+  Environment:
+    Type: String
+    AllowedValues: [dev, staging, prod]
+  LogRetentionDays:
+    Type: Number
+    Default: 30
+    AllowedValues: [1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365, 400, 545, 731, 1827, 3653]
+  AlarmEmail:
+    Type: String
+    Default: ""
+    AllowedPattern: "^$|^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$"
+    Description: Receives alarm mail. Empty creates the topic with no subscriber.
+  LatencyP99ThresholdMs:
+    Type: Number
+    Default: 2000
+    MinValue: 100
+  DatabaseConnectionsThreshold:
+    Type: Number
+    Default: 80
+    MinValue: 5
+    Description: Alarm when connections pass this. Keep it under 80 percent of the database max_connections.
+
+Conditions:
+  HasAlarmEmail: !Not [!Equals [!Ref AlarmEmail, ""]]
+
+Resources:
+  # ---------- alarm topic ----------
+  AlarmKey:
+    Type: AWS::KMS::Key
+    Properties:
+      Description: !Sub "${ProjectName}-${Environment} alarm notifications"
+      EnableKeyRotation: true
+      KeyPolicy:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: EnableIamPolicies
+            Effect: Allow
+            Principal: { AWS: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:root" }
+            Action: "kms:*"
+            Resource: "*"
+          - Sid: AllowCloudWatchAlarms
+            Effect: Allow
+            Principal: { Service: cloudwatch.amazonaws.com }
+            Action: [kms:Decrypt, kms:GenerateDataKey*]
+            Resource: "*"
+            Condition:
+              StringEquals: { "aws:SourceAccount": !Ref "AWS::AccountId" }
+  AlarmTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub "${ProjectName}-${Environment}-alarms"
+      KmsMasterKeyId: !Ref AlarmKey
+  AlarmSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlarmEmail
+    Properties:
+      TopicArn: !Ref AlarmTopic
+      Protocol: email
+      Endpoint: !Ref AlarmEmail
+
+  # ---------- retention ----------
+  # App Runner and RDS create their log groups themselves, with no expiry, under names that contain
+  # generated ids. This function creates each group if it is missing and sets the retention.
+  RetentionFunctionLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${ProjectName}-${Environment}-log-retention"
+      RetentionInDays: !Ref LogRetentionDays
+  RetentionFunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: set-retention
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub "${RetentionFunctionLogGroup.Arn}:*"
+              - Effect: Allow
+                Action: [logs:CreateLogGroup, logs:PutRetentionPolicy]
+                Resource:
+                  - !Sub
+                    - "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/apprunner/${Name}/*"
+                    - Name: !ImportValue { "Fn::Sub": "${ProjectName}-${Environment}-ServiceName" }
+                  - !Sub
+                    - "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/rds/instance/${Id}/*"
+                    - Id: !ImportValue { "Fn::Sub": "${ProjectName}-${Environment}-DatabaseIdentifier" }
+  RetentionFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: RetentionFunctionLogGroup
+    Properties:
+      FunctionName: !Sub "${ProjectName}-${Environment}-log-retention"
+      Runtime: python3.12
+      Handler: index.handler
+      Timeout: 60
+      Role: !GetAtt RetentionFunctionRole.Arn
+      Code:
+        ZipFile: |
+          import boto3
+          import cfnresponse
+
+          logs = boto3.client("logs")
+
+          def handler(event, context):
+              try:
+                  if event["RequestType"] != "Delete":
+                      props = event["ResourceProperties"]
+                      for name in props["LogGroupNames"]:
+                          try:
+                              logs.create_log_group(logGroupName=name)
+                          except logs.exceptions.ResourceAlreadyExistsException:
+                              pass
+                          logs.put_retention_policy(logGroupName=name, retentionInDays=int(props["RetentionInDays"]))
+                  cfnresponse.send(event, context, cfnresponse.SUCCESS, {})
+              except Exception as error:
+                  print(error)
+                  cfnresponse.send(event, context, cfnresponse.FAILED, {"Error": str(error)})
+  LogRetention:
+    Type: Custom::LogRetention
+    Properties:
+      ServiceToken: !GetAtt RetentionFunction.Arn
+      RetentionInDays: !Ref LogRetentionDays
+      LogGroupNames:
+        - !Sub
+          - "/aws/apprunner/${Name}/${Id}/application"
+          - Name: !ImportValue { "Fn::Sub": "${ProjectName}-${Environment}-ServiceName" }
+            Id: !ImportValue { "Fn::Sub": "${ProjectName}-${Environment}-ServiceId" }
+        - !Sub
+          - "/aws/apprunner/${Name}/${Id}/service"
+          - Name: !ImportValue { "Fn::Sub": "${ProjectName}-${Environment}-ServiceName" }
+            Id: !ImportValue { "Fn::Sub": "${ProjectName}-${Environment}-ServiceId" }
+        - !Sub
+          - "/aws/rds/instance/${Id}/postgresql"
+          - Id: !ImportValue { "Fn::Sub": "${ProjectName}-${Environment}-DatabaseIdentifier" }
+        - !Sub
+          - "/aws/rds/instance/${Id}/upgrade"
+          - Id: !ImportValue { "Fn::Sub": "${ProjectName}-${Environment}-DatabaseIdentifier" }
+
+  # ---------- application error metric ----------
+  ApplicationErrorFilter:
+    Type: AWS::Logs::MetricFilter
+    DependsOn: LogRetention
+    Properties:
+      LogGroupName: !Sub
+        - "/aws/apprunner/${Name}/${Id}/application"
+        - Name: !ImportValue { "Fn::Sub": "${ProjectName}-${Environment}-ServiceName" }
+          Id: !ImportValue { "Fn::Sub": "${ProjectName}-${Environment}-ServiceId" }
+      FilterPattern: '" ERROR "'
+      MetricTransformations:
+        - MetricNamespace: !Sub "${ProjectName}/${Environment}"
+          MetricName: ApplicationErrors
+          MetricValue: "1"
+          DefaultValue: 0
+          Unit: Count
+
+  # ---------- alarms: App Runner ----------
+  Http5xxAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${ProjectName}-${Environment}-http-5xx"
+      AlarmDescription: The service is answering with server errors.
+      Namespace: AWS/AppRunner
+      MetricName: 5xxStatusResponses
+      Dimensions:
+        - { Name: ServiceName, Value: !ImportValue { "Fn::Sub": "${ProjectName}-${Environment}-ServiceName" } }
+        - { Name: ServiceID, Value: !ImportValue { "Fn::Sub": "${ProjectName}-${Environment}-ServiceId" } }
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 2
+      DatapointsToAlarm: 2
+      Threshold: 10
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+      OKActions: [!Ref AlarmTopic]
+  LatencyAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${ProjectName}-${Environment}-latency-p99"
+      AlarmDescription: Slowest one percent of requests exceeds the threshold.
+      Namespace: AWS/AppRunner
+      MetricName: RequestLatency
+      Dimensions:
+        - { Name: ServiceName, Value: !ImportValue { "Fn::Sub": "${ProjectName}-${Environment}-ServiceName" } }
+        - { Name: ServiceID, Value: !ImportValue { "Fn::Sub": "${ProjectName}-${Environment}-ServiceId" } }
+      ExtendedStatistic: p99
+      Period: 300
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 3
+      Threshold: !Ref LatencyP99ThresholdMs
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+      OKActions: [!Ref AlarmTopic]
+  ServiceCpuAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${ProjectName}-${Environment}-service-cpu"
+      AlarmDescription: Instances are CPU bound. Raise Cpu or MaxSize.
+      Namespace: AWS/AppRunner
+      MetricName: CPUUtilization
+      Dimensions:
+        - { Name: ServiceName, Value: !ImportValue { "Fn::Sub": "${ProjectName}-${Environment}-ServiceName" } }
+        - { Name: ServiceID, Value: !ImportValue { "Fn::Sub": "${ProjectName}-${Environment}-ServiceId" } }
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 3
+      Threshold: 80
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+      OKActions: [!Ref AlarmTopic]
+  ServiceMemoryAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${ProjectName}-${Environment}-service-memory"
+      AlarmDescription: Instances are close to the memory limit. Raise Memory before the JVM is killed.
+      Namespace: AWS/AppRunner
+      MetricName: MemoryUtilization
+      Dimensions:
+        - { Name: ServiceName, Value: !ImportValue { "Fn::Sub": "${ProjectName}-${Environment}-ServiceName" } }
+        - { Name: ServiceID, Value: !ImportValue { "Fn::Sub": "${ProjectName}-${Environment}-ServiceId" } }
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 3
+      Threshold: 85
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+      OKActions: [!Ref AlarmTopic]
+  ApplicationErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    DependsOn: ApplicationErrorFilter
+    Properties:
+      AlarmName: !Sub "${ProjectName}-${Environment}-application-errors"
+      AlarmDescription: ERROR lines in the application log.
+      Namespace: !Sub "${ProjectName}/${Environment}"
+      MetricName: ApplicationErrors
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 20
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+      OKActions: [!Ref AlarmTopic]
+
+  # ---------- alarms: database ----------
+  DatabaseCpuAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${ProjectName}-${Environment}-db-cpu"
+      Namespace: AWS/RDS
+      MetricName: CPUUtilization
+      Dimensions:
+        - { Name: DBInstanceIdentifier, Value: !ImportValue { "Fn::Sub": "${ProjectName}-${Environment}-DatabaseIdentifier" } }
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 3
+      Threshold: 80
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: breaching
+      AlarmActions: [!Ref AlarmTopic]
+      OKActions: [!Ref AlarmTopic]
+  DatabaseStorageAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${ProjectName}-${Environment}-db-free-storage"
+      AlarmDescription: Less than 2 GiB free. Storage autoscaling may be at its ceiling.
+      Namespace: AWS/RDS
+      MetricName: FreeStorageSpace
+      Dimensions:
+        - { Name: DBInstanceIdentifier, Value: !ImportValue { "Fn::Sub": "${ProjectName}-${Environment}-DatabaseIdentifier" } }
+      Statistic: Minimum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 2147483648
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions: [!Ref AlarmTopic]
+      OKActions: [!Ref AlarmTopic]
+  DatabaseMemoryAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${ProjectName}-${Environment}-db-freeable-memory"
+      AlarmDescription: Less than 128 MiB freeable memory.
+      Namespace: AWS/RDS
+      MetricName: FreeableMemory
+      Dimensions:
+        - { Name: DBInstanceIdentifier, Value: !ImportValue { "Fn::Sub": "${ProjectName}-${Environment}-DatabaseIdentifier" } }
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 3
+      Threshold: 134217728
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions: [!Ref AlarmTopic]
+      OKActions: [!Ref AlarmTopic]
+  DatabaseConnectionsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${ProjectName}-${Environment}-db-connections"
+      AlarmDescription: Connection count is near the database limit. Check MaxSize x DatabasePoolSize.
+      Namespace: AWS/RDS
+      MetricName: DatabaseConnections
+      Dimensions:
+        - { Name: DBInstanceIdentifier, Value: !ImportValue { "Fn::Sub": "${ProjectName}-${Environment}-DatabaseIdentifier" } }
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 2
+      DatapointsToAlarm: 2
+      Threshold: !Ref DatabaseConnectionsThreshold
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+      OKActions: [!Ref AlarmTopic]
+
+  # ---------- dashboard ----------
+  Dashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub "${ProjectName}-${Environment}"
+      DashboardBody: !Sub
+        - |
+          {
+            "widgets": [
+              { "type": "metric", "x": 0, "y": 0, "width": 12, "height": 6,
+                "properties": { "title": "Requests and 5xx", "region": "${AWS::Region}", "stat": "Sum", "period": 300,
+                  "metrics": [
+                    ["AWS/AppRunner", "RequestCount", "ServiceName", "${Name}", "ServiceID", "${Id}"],
+                    [".", "5xxStatusResponses", ".", ".", ".", "."],
+                    [".", "4xxStatusResponses", ".", ".", ".", "."] ] } },
+              { "type": "metric", "x": 12, "y": 0, "width": 12, "height": 6,
+                "properties": { "title": "Latency", "region": "${AWS::Region}", "period": 300,
+                  "metrics": [
+                    ["AWS/AppRunner", "RequestLatency", "ServiceName", "${Name}", "ServiceID", "${Id}", { "stat": "p50" }],
+                    ["...", { "stat": "p99" }] ] } },
+              { "type": "metric", "x": 0, "y": 6, "width": 12, "height": 6,
+                "properties": { "title": "CPU, memory, instances", "region": "${AWS::Region}", "stat": "Average", "period": 300,
+                  "metrics": [
+                    ["AWS/AppRunner", "CPUUtilization", "ServiceName", "${Name}", "ServiceID", "${Id}"],
+                    [".", "MemoryUtilization", ".", ".", ".", "."],
+                    [".", "ActiveInstances", ".", ".", ".", ".", { "stat": "Maximum", "yAxis": "right" }] ] } },
+              { "type": "metric", "x": 12, "y": 6, "width": 12, "height": 6,
+                "properties": { "title": "Application ERROR log lines", "region": "${AWS::Region}", "stat": "Sum", "period": 300,
+                  "metrics": [ ["${ProjectName}/${Environment}", "ApplicationErrors"] ] } },
+              { "type": "metric", "x": 0, "y": 12, "width": 12, "height": 6,
+                "properties": { "title": "Database CPU and connections", "region": "${AWS::Region}", "stat": "Average", "period": 300,
+                  "metrics": [
+                    ["AWS/RDS", "CPUUtilization", "DBInstanceIdentifier", "${Db}"],
+                    [".", "DatabaseConnections", ".", ".", { "yAxis": "right" }] ] } },
+              { "type": "metric", "x": 12, "y": 12, "width": 12, "height": 6,
+                "properties": { "title": "Database free storage and memory", "region": "${AWS::Region}", "stat": "Average", "period": 300,
+                  "metrics": [
+                    ["AWS/RDS", "FreeStorageSpace", "DBInstanceIdentifier", "${Db}"],
+                    [".", "FreeableMemory", ".", "."] ] } }
+            ]
+          }
+        - Name: !ImportValue { "Fn::Sub": "${ProjectName}-${Environment}-ServiceName" }
+          Id: !ImportValue { "Fn::Sub": "${ProjectName}-${Environment}-ServiceId" }
+          Db: !ImportValue { "Fn::Sub": "${ProjectName}-${Environment}-DatabaseIdentifier" }
+
+Outputs:
+  AlarmTopicArn:
+    Value: !Ref AlarmTopic
+    Export: { Name: !Sub "${ProjectName}-${Environment}-AlarmTopicArn" }
+  DashboardName:
+    Value: !Ref Dashboard

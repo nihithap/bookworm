@@ -1,0 +1,6 @@
+target/
+.env
+.bob/
+.idea/
+.vscode/
+*.iml

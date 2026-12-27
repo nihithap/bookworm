@@ -1,0 +1,27 @@
+-- V2: genre tree shown in the left menu of the storefront (all top level), plus the Fiction / Non-fiction / Thriller /
+-- Horror / Love tags the book cards show.
+INSERT INTO catalog.category (name, slug, sort_order) VALUES
+    ('Romance',              'romance',               10),
+    ('Mystery',              'mystery',               20),
+    ('Science Fiction',      'science-fiction',       30),
+    ('Fantasy',              'fantasy',               40),
+    ('Historical',           'historical',            50),
+    ('Biography',            'biography',             60),
+    ('Self-help',            'self-help',             70),
+    ('Memoir',               'memoir',                80),
+    ('Travel',               'travel',                90),
+    ('Cooking',              'cooking',              100),
+    ('Children''s',          'childrens',            110),
+    ('Young Adult',          'young-adult',          120),
+    ('Comics & Graphic Novels', 'comics-graphic-novels', 130),
+    ('Poetry',               'poetry',               140),
+    ('Drama',                'drama',                150),
+    ('Science',              'science',              160),
+    ('Philosophy',           'philosophy',           170),
+    ('Religion',             'religion',             180),
+    ('Language Learning',    'language-learning',    190),
+    ('Fiction',              'fiction',              200),
+    ('Non-fiction',          'non-fiction',          210),
+    ('Thriller',             'thriller',             220),
+    ('Horror',               'horror',               230),
+    ('Love',                 'love',                 240);

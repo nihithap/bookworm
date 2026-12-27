@@ -1,0 +1,249 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Bookworm IAM for one environment: App Runner access role (pull from ECR), App Runner instance
+  role (read secrets, write traces), CloudFormation execution role for the App Runner stack,
+  and the GitHub Actions role (OIDC, no stored AWS keys).
+  Deploy with CAPABILITY_NAMED_IAM, after 02-ecr, 03-secrets and 04-rds.
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: bookworm
+    AllowedPattern: "^[a-z][a-z0-9-]{1,18}$"
+  Environment:
+    Type: String
+    AllowedValues: [dev, staging, prod]
+  GitHubOrg:
+    Type: String
+    AllowedPattern: "^[A-Za-z0-9-]+$"
+    Description: GitHub organisation or user that owns the repository.
+  GitHubRepo:
+    Type: String
+    AllowedPattern: "^[A-Za-z0-9._-]+$"
+  CreateGitHubOidcProvider:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      The provider exists once per AWS account. Set "true" in the first environment you deploy
+      to an account and "false" for the others.
+
+Conditions:
+  CreateOidcProvider: !Equals [!Ref CreateGitHubOidcProvider, "true"]
+
+Resources:
+  GitHubOidcProvider:
+    Type: AWS::IAM::OIDCProvider
+    Condition: CreateOidcProvider
+    Properties:
+      Url: https://token.actions.githubusercontent.com
+      ClientIdList: [sts.amazonaws.com]
+
+  # ---------- App Runner: pulls the image ----------
+  AppRunnerAccessRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${ProjectName}-${Environment}-apprunner-access"
+      Description: Lets App Runner pull the application image from ECR.
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: build.apprunner.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { "aws:SourceAccount": !Ref "AWS::AccountId" }
+      Policies:
+        - PolicyName: pull-image
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: "*"
+              - Effect: Allow
+                Action: [ecr:BatchGetImage, ecr:GetDownloadUrlForLayer, ecr:DescribeImages]
+                Resource: !ImportValue { "Fn::Sub": "${ProjectName}-RepositoryArn" }
+
+  # ---------- App Runner: what the running application may do ----------
+  AppRunnerInstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${ProjectName}-${Environment}-apprunner-instance"
+      Description: Identity of the running application. Reads its own secrets and writes X-Ray traces, nothing else.
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: tasks.apprunner.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { "aws:SourceAccount": !Ref "AWS::AccountId" }
+      ManagedPolicyArns:
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/AWSXRayDaemonWriteAccess"
+      Policies:
+        - PolicyName: read-own-secrets
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource:
+                  - !ImportValue { "Fn::Sub": "${ProjectName}-${Environment}-JwtSigningSecretArn" }
+                  - !ImportValue { "Fn::Sub": "${ProjectName}-${Environment}-PaymentGatewaySecretArn" }
+                  - !ImportValue { "Fn::Sub": "${ProjectName}-${Environment}-CarrierWebhookSecretArn" }
+                  - !ImportValue { "Fn::Sub": "${ProjectName}-${Environment}-DownloadLinkSecretArn" }
+                  - !ImportValue { "Fn::Sub": "${ProjectName}-${Environment}-DatabaseSecretArn" }
+              - Effect: Allow
+                Action: kms:Decrypt
+                Resource: !ImportValue { "Fn::Sub": "${ProjectName}-${Environment}-SecretsKeyArn" }
+                Condition:
+                  StringEquals:
+                    "kms:ViaService": !Sub "secretsmanager.${AWS::Region}.amazonaws.com"
+
+  # ---------- CloudFormation: changes the App Runner stack on the pipeline's behalf ----------
+  CloudFormationExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${ProjectName}-${Environment}-cfn-execution"
+      Description: Assumed by CloudFormation to create or update the App Runner stack. Not assumable by people or GitHub.
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: cloudformation.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { "aws:SourceAccount": !Ref "AWS::AccountId" }
+      Policies:
+        - PolicyName: manage-apprunner-stack
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: AppRunnerResourcesOfThisEnvironment
+                Effect: Allow
+                Action: apprunner:*
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:apprunner:${AWS::Region}:${AWS::AccountId}:service/${ProjectName}-${Environment}-*"
+                  - !Sub "arn:${AWS::Partition}:apprunner:${AWS::Region}:${AWS::AccountId}:vpcconnector/${ProjectName}-${Environment}-*"
+                  - !Sub "arn:${AWS::Partition}:apprunner:${AWS::Region}:${AWS::AccountId}:autoscalingconfiguration/${ProjectName}-${Environment}-*"
+                  - !Sub "arn:${AWS::Partition}:apprunner:${AWS::Region}:${AWS::AccountId}:observabilityconfiguration/${ProjectName}-${Environment}-*"
+              - Sid: PassOnlyTheTwoApplicationRoles
+                Effect: Allow
+                Action: iam:PassRole
+                Resource:
+                  - !GetAtt AppRunnerAccessRole.Arn
+                  - !GetAtt AppRunnerInstanceRole.Arn
+                Condition:
+                  StringEquals:
+                    "iam:PassedToService": [build.apprunner.amazonaws.com, tasks.apprunner.amazonaws.com]
+              - Sid: AppRunnerServiceLinkedRole
+                Effect: Allow
+                Action: iam:CreateServiceLinkedRole
+                Resource: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/aws-service-role/apprunner.amazonaws.com/AWSServiceRoleForAppRunner"
+                Condition:
+                  StringEquals: { "iam:AWSServiceName": apprunner.amazonaws.com }
+              - Sid: VpcConnectorLookups
+                Effect: Allow
+                Action:
+                  - ec2:DescribeSubnets
+                  - ec2:DescribeSecurityGroups
+                  - ec2:DescribeVpcs
+                Resource: "*"
+              - Sid: OptionalWebAclAssociation
+                Effect: Allow
+                Action:
+                  - wafv2:AssociateWebACL
+                  - wafv2:DisassociateWebACL
+                  - wafv2:GetWebACL
+                  - wafv2:GetWebACLForResource
+                  - wafv2:ListResourcesForWebACL
+                Resource: "*"
+
+  # ---------- GitHub Actions ----------
+  GitHubActionsRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${ProjectName}-${Environment}-github-actions"
+      Description: Assumed by the GitHub Actions job that runs in the GitHub environment of the same name.
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              # Ref on the provider returns its ARN, which also orders creation when it is made in this stack.
+              Federated: !If
+                - CreateOidcProvider
+                - !Ref GitHubOidcProvider
+                - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:oidc-provider/token.actions.githubusercontent.com"
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                "token.actions.githubusercontent.com:aud": sts.amazonaws.com
+                # Only jobs that run in this GitHub environment (and so passed its protection rules).
+                "token.actions.githubusercontent.com:sub": !Sub "repo:${GitHubOrg}/${GitHubRepo}:environment:${Environment}"
+      Policies:
+        - PolicyName: push-image-and-deploy-service
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: "*"
+              - Sid: PushAndReadImages
+                Effect: Allow
+                Action:
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:BatchGetImage
+                  - ecr:CompleteLayerUpload
+                  - ecr:DescribeImages
+                  - ecr:DescribeImageScanFindings
+                  - ecr:GetDownloadUrlForLayer
+                  - ecr:InitiateLayerUpload
+                  - ecr:PutImage
+                  - ecr:UploadLayerPart
+                Resource: !ImportValue { "Fn::Sub": "${ProjectName}-RepositoryArn" }
+              - Sid: ChangeOnlyTheAppRunnerStack
+                Effect: Allow
+                Action:
+                  - cloudformation:CreateChangeSet
+                  - cloudformation:DeleteChangeSet
+                  - cloudformation:DescribeChangeSet
+                  - cloudformation:ExecuteChangeSet
+                  - cloudformation:ContinueUpdateRollback
+                  - cloudformation:CancelUpdateStack
+                Resource: !Sub "arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${ProjectName}-${Environment}-apprunner/*"
+              - Sid: ReadStacks
+                Effect: Allow
+                Action:
+                  - cloudformation:DescribeStacks
+                  - cloudformation:DescribeStackEvents
+                  - cloudformation:GetTemplateSummary
+                Resource: "*"
+              - Sid: HandOverToTheExecutionRole
+                Effect: Allow
+                Action: iam:PassRole
+                Resource: !GetAtt CloudFormationExecutionRole.Arn
+                Condition:
+                  StringEquals: { "iam:PassedToService": cloudformation.amazonaws.com }
+              - Sid: ReadServiceState
+                Effect: Allow
+                Action:
+                  - apprunner:DescribeService
+                  - apprunner:ListOperations
+                Resource: !Sub "arn:${AWS::Partition}:apprunner:${AWS::Region}:${AWS::AccountId}:service/${ProjectName}-${Environment}-*"
+
+Outputs:
+  AppRunnerAccessRoleArn:
+    Value: !GetAtt AppRunnerAccessRole.Arn
+    Export: { Name: !Sub "${ProjectName}-${Environment}-AppRunnerAccessRoleArn" }
+  AppRunnerInstanceRoleArn:
+    Value: !GetAtt AppRunnerInstanceRole.Arn
+    Export: { Name: !Sub "${ProjectName}-${Environment}-AppRunnerInstanceRoleArn" }
+  CloudFormationExecutionRoleArn:
+    Value: !GetAtt CloudFormationExecutionRole.Arn
+    Export: { Name: !Sub "${ProjectName}-${Environment}-CloudFormationExecutionRoleArn" }
+  GitHubActionsRoleArn:
+    Description: Put this in the GitHub environment variable AWS_ROLE_ARN.
+    Value: !GetAtt GitHubActionsRole.Arn

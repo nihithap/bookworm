@@ -1,0 +1,265 @@
+name: CI/CD
+
+# feature/*  build, unit test, integration test, Sonar, Docker build            (nothing leaves GitHub)
+# pull request to develop or main: the same checks
+# develop    the same, then push to ECR and deploy to dev
+# main       the same, then push to ECR, deploy to staging, then prod after approval
+# Build once: the image tested and pushed is the one deployed to every environment.
+
+on:
+  push:
+    branches: [main, develop, "feature/**"]
+  pull_request:
+    branches: [main, develop]
+
+# A newer push to a feature branch or pull request cancels the older run. develop and main never
+# cancel, so a deployment is never cut off half way.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.ref != 'refs/heads/develop' }}
+
+permissions:
+  contents: read
+
+env:
+  JAVA_VERSION: "21"
+  MAVEN_ARGS: -B -ntp
+
+jobs:
+  build:
+    name: Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+          cache: maven
+      - name: Compile and package every module
+        run: mvn ${{ env.MAVEN_ARGS }} -DskipTests package
+
+  unit-test:
+    name: Unit test
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+          cache: maven
+      # Every module except bookworm-app, whose tests are the integration tests below.
+      - name: Run unit tests
+        run: mvn ${{ env.MAVEN_ARGS }} verify -pl '!bookworm-app'
+      - name: Keep the coverage data for Sonar
+        if: always()
+        run: find . -path '*/target/jacoco.exec' -print0 | xargs -0 -r tar czf unit-jacoco.tgz
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: unit-jacoco
+          path: unit-jacoco.tgz
+          if-no-files-found: ignore
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: unit-test-reports
+          path: "**/target/surefire-reports"
+          retention-days: 7
+
+  integration-test:
+    name: Integration test
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+          cache: maven
+      # bookworm-app is tested on its own, against its sibling modules built just now.
+      - name: Install the modules bookworm-app depends on
+        run: mvn ${{ env.MAVEN_ARGS }} -DskipTests install -pl bookworm-app -am
+      # The tests start PostgreSQL 16 in a Testcontainers container; ubuntu-latest has Docker.
+      - name: Run integration tests (PostgreSQL, Flyway, API, security, order workflow)
+        run: mvn ${{ env.MAVEN_ARGS }} verify -pl bookworm-app
+      - name: Keep the coverage data for Sonar
+        if: always()
+        run: tar czf it-jacoco.tgz bookworm-app/target/jacoco.exec
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: it-jacoco
+          path: it-jacoco.tgz
+          if-no-files-found: ignore
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: integration-test-reports
+          path: bookworm-app/target/surefire-reports
+          retention-days: 7
+
+  sonar:
+    name: Sonar
+    needs: [unit-test, integration-test]
+    # Secrets are not given to pull requests from forks.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # Sonar needs the history for blame and new-code detection
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+          cache: maven
+      - uses: actions/download-artifact@v4
+        with:
+          name: unit-jacoco
+      - uses: actions/download-artifact@v4
+        with:
+          name: it-jacoco
+      - name: Restore the coverage data
+        run: |
+          tar xzf unit-jacoco.tgz
+          tar xzf it-jacoco.tgz
+      # -DskipTests: the tests already ran. verify still compiles and builds the aggregate JaCoCo report
+      # from the restored data, and the scanner reads it.
+      - name: Analyse and wait for the quality gate
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        run: >
+          mvn ${{ env.MAVEN_ARGS }} -DskipTests verify
+          org.sonarsource.scanner.maven:sonar-maven-plugin:5.0.0.4389:sonar
+          -Dsonar.host.url=${{ vars.SONAR_HOST_URL }}
+          -Dsonar.projectKey=${{ vars.SONAR_PROJECT_KEY }}
+          -Dsonar.organization=${{ vars.SONAR_ORGANIZATION }}
+          -Dsonar.coverage.jacoco.xmlReportPaths=${{ github.workspace }}/bookworm-app/target/site/jacoco-aggregate/jacoco.xml
+          -Dsonar.coverage.exclusions=**/*MapperImpl.java
+          -Dsonar.qualitygate.wait=true
+
+  docker-build:
+    name: Docker build
+    needs: [unit-test, integration-test]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      image_tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: meta
+        run: echo "tag=${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@v3
+      - name: Build the image (the Dockerfile compiles the code and packages the jar)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          tags: bookworm:${{ steps.meta.outputs.tag }}
+          outputs: type=docker,dest=${{ runner.temp }}/image.tar
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - uses: actions/upload-artifact@v4
+        with:
+          name: image
+          path: ${{ runner.temp }}/image.tar
+          retention-days: 1
+
+  push-ecr:
+    name: Push to ECR
+    # Sonar must pass before an image reaches the registry. On feature branches and pull requests nothing is pushed.
+    needs: [sonar, docker-build]
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # develop publishes with the dev role, main with the staging role. The repository is shared.
+    environment: ${{ github.ref == 'refs/heads/main' && 'staging' || 'dev' }}
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      image_tag: ${{ needs.docker-build.outputs.image_tag }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: image
+          path: ${{ runner.temp }}
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          role-session-name: gha-push-${{ github.run_id }}
+      - id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+      - name: Push the image
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+          REPOSITORY: ${{ vars.ECR_REPOSITORY }}
+          TAG: ${{ needs.docker-build.outputs.image_tag }}
+        run: |
+          docker load --input "${RUNNER_TEMP}/image.tar"
+          # Tags are immutable. A re-run of the same commit finds its image already there.
+          if aws ecr describe-images --repository-name "${REPOSITORY}" --image-ids "imageTag=${TAG}" >/dev/null 2>&1; then
+            echo "${REPOSITORY}:${TAG} is already in ECR; not pushing again."
+            exit 0
+          fi
+          docker tag "bookworm:${TAG}" "${REGISTRY}/${REPOSITORY}:${TAG}"
+          docker push "${REGISTRY}/${REPOSITORY}:${TAG}"
+      - name: Stop on critical vulnerabilities
+        env:
+          REPOSITORY: ${{ vars.ECR_REPOSITORY }}
+          TAG: ${{ needs.docker-build.outputs.image_tag }}
+        run: |
+          aws ecr wait image-scan-complete --repository-name "${REPOSITORY}" --image-id "imageTag=${TAG}"
+          critical="$(aws ecr describe-image-scan-findings --repository-name "${REPOSITORY}" --image-id "imageTag=${TAG}" \
+            --query 'imageScanFindings.findingSeverityCounts.CRITICAL' --output text)"
+          [ "${critical}" = "None" ] && critical=0
+          echo "Critical findings: ${critical}"
+          [ "${critical}" -eq 0 ]
+
+  deploy-dev:
+    name: Deploy dev
+    needs: push-ecr
+    if: github.event_name == 'push' && github.ref == 'refs/heads/develop'
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/deploy.yml
+    with:
+      environment: dev
+      image_tag: ${{ needs.push-ecr.outputs.image_tag }}
+
+  deploy-staging:
+    name: Deploy staging
+    needs: push-ecr
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/deploy.yml
+    with:
+      environment: staging
+      image_tag: ${{ needs.push-ecr.outputs.image_tag }}
+
+  # The prod GitHub environment requires a reviewer, so this waits for an approval.
+  deploy-prod:
+    name: Deploy prod
+    needs: [push-ecr, deploy-staging]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/deploy.yml
+    with:
+      environment: prod
+      image_tag: ${{ needs.push-ecr.outputs.image_tag }}
